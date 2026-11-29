@@ -106,7 +106,7 @@ async function importToPhotoshop(node) {
   const jobId = node.__photoshopBridgeJobId
   const toast = app.extensionManager.toast
   if (!jobId) {
-    toast.warning('请先运行 Save Image', { description: '运行成功后可从节点按钮手动导入图层。' })
+    toast.warning('请先运行 Save Image', { description: '运行成功后会自动导入，也可以点击此按钮额外导入一份。' })
     return
   }
   const progress = toast.loading('正在请求导入 Photoshop…')
@@ -116,7 +116,7 @@ async function importToPhotoshop(node) {
       headers: { 'Content-Type': 'application/json' },
       body: '{}'
     })
-    toast.success('已请求导入 Photoshop', { description: '请保持 Photoshop 桥接面板已连接并打开。' })
+    toast.success('已加入额外导入队列', { description: 'Photoshop 会再创建一个备份图层。' })
   } catch (error) {
     toast.error('无法导入图层', { description: error.message })
   } finally {
