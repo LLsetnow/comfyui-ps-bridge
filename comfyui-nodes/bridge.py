@@ -349,6 +349,7 @@ class Delivery:
     mask: bytes
     expires: float
     channels: int = 4
+    requested: bool = False
     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _bundle_raw: bytes | None = field(default=None, init=False, repr=False)
     _bundle_gzip: bytes | None = field(default=None, init=False, repr=False)
@@ -388,6 +389,7 @@ class Delivery:
 class StagedRun:
     prompt_id: str
     deliveries: dict[str, Delivery] = field(default_factory=dict)
+    completed: bool = False
 
 
 class Bridge:
@@ -644,6 +646,34 @@ class Bridge:
                 self.staged[run_id] = run
             run.deliveries[node_id] = job
         self._notify_stage()
+        return metadata["id"]
+
+    def request_delivery(self, job_id):
+        now = time.monotonic()
+        with self.lock:
+            self.prune(now)
+            for run_id, run in list(self.staged.items()):
+                job = next((item for item in run.deliveries.values() if item.metadata["id"] == job_id), None)
+                if job is None:
+                    continue
+                if run.completed:
+                    job.expires = now + RESULT_TTL
+                    self.pending[job_id] = job
+                    del run.deliveries[next(node_id for node_id, item in run.deliveries.items() if item is job)]
+                    if not run.deliveries:
+                        del self.staged[run_id]
+                    notify_session = job.metadata["session_id"]
+                else:
+                    job.requested = True
+                    notify_session = None
+                break
+            else:
+                if job_id in self.pending:
+                    return True
+                return False
+        if notify_session:
+            self._notify_session(notify_session)
+        return True
 
     def reconcile(self, queue):
         now = time.monotonic()
@@ -656,16 +686,26 @@ class Bridge:
             if history is None or history[0] != run_id:
                 continue
             with self.lock:
-                run = self.staged.pop(run_id, None)
-                if run is not None and history[1]:
-                    for job in run.deliveries.values():
-                        job.expires = now + RESULT_TTL
-                        self.pending[job.metadata["id"]] = job
-                        notify_sessions.add(job.metadata["session_id"])
+                run = self.staged.get(run_id)
+                if run is None:
+                    continue
+                if not history[1]:
+                    del self.staged[run_id]
+                    continue
+                run.completed = True
+                for node_id, job in list(run.deliveries.items()):
+                    if not job.requested:
+                        continue
+                    job.expires = now + RESULT_TTL
+                    self.pending[job.metadata["id"]] = job
+                    notify_sessions.add(job.metadata["session_id"])
+                    del run.deliveries[node_id]
+                if not run.deliveries:
+                    del self.staged[run_id]
         for session_id in notify_sessions:
             self._notify_session(session_id)
         with self.lock:
-            return bool(self.staged)
+            return any(not run.completed for run in self.staged.values())
 
     def _poll_panel_locked(self, session_id, supports_capture, now):
         self.prune(now)
@@ -778,7 +818,7 @@ def stage_result(run_id, capture_id, node_id, result):
     context = get_executing_context()
     if context is None or not run_id:
         raise BridgeError("The Photoshop result has no active ComfyUI workflow.")
-    _STATE.stage(context.prompt_id, run_id, get_capture(capture_id), node_id, result)
+    return _STATE.stage(context.prompt_id, run_id, get_capture(capture_id), node_id, result)
 
 
 async def _read_body(request, max_bytes):
@@ -1012,6 +1052,15 @@ def register(server, node_types, capture_preview):
             return web.json_response(await _STATE.wait_panel(session_id, supports_capture, wait))
         return web.json_response(_STATE.poll_panel(session_id, supports_capture))
 
+    @routes.post(f"{API}/jobs/{{job_id}}/import")
+    @browser_only
+    async def import_job(request):
+        if request.content_type != "application/json":
+            raise BridgeError("Expected application/json.")
+        if not _STATE.request_delivery(request.match_info["job_id"]):
+            return web.json_response({"error": "Photoshop result is no longer available."}, status=404)
+        return web.json_response({"ok": True}, status=202)
+
     @routes.post(f"{API}/sessions/bye")
     @authorized
     async def session_bye(request):
@@ -1076,7 +1125,7 @@ def register(server, node_types, capture_preview):
             else:
                 stage_waiter.clear()
                 with _STATE.lock:
-                    has_staged = bool(_STATE.staged)
+                    has_staged = any(not run.completed for run in _STATE.staged.values())
                 if has_staged:
                     continue
                 with suppress(asyncio.TimeoutError):

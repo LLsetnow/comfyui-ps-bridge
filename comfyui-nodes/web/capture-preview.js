@@ -8,6 +8,8 @@ const nodeKinds = {
   PSBridgeLoadMask: 'mask'
 }
 const captureLabel = '捕获并预览'
+const importLabel = '导入到 Photoshop'
+const saveNodeKind = 'PSBridgeSaveImage'
 let captureInFlight = null
 
 async function bridgeRequest(path, options) {
@@ -100,16 +102,48 @@ async function captureAndPreview(node) {
   }
 }
 
+async function importToPhotoshop(node) {
+  const jobId = node.__photoshopBridgeJobId
+  const toast = app.extensionManager.toast
+  if (!jobId) {
+    toast.warning('请先运行 Save Image', { description: '运行成功后可从节点按钮手动导入图层。' })
+    return
+  }
+  const progress = toast.loading('正在请求导入 Photoshop…')
+  try {
+    await bridgeRequest(`/jobs/${encodeURIComponent(jobId)}/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    })
+    toast.success('已请求导入 Photoshop', { description: '请保持 Photoshop 桥接面板已连接并打开。' })
+  } catch (error) {
+    toast.error('无法导入图层', { description: error.message })
+  } finally {
+    toast.dismiss(progress)
+  }
+}
+
 app.registerExtension({
   name: 'PhotoshopBridge.CapturePreview',
   setup() {
     watchSourcePreviewSizes()
   },
   nodeCreated(node) {
-    if (!Object.hasOwn(nodeKinds, node.comfyClass)) return
-    hideCaptureIdWidget(node)
-    showSourcePreviewSize(node)
-    const widget = node.addWidget('button', captureLabel, null, () => { void captureAndPreview(node) }, { serialize: false })
-    widget.serialize = false
+    if (Object.hasOwn(nodeKinds, node.comfyClass)) {
+      hideCaptureIdWidget(node)
+      showSourcePreviewSize(node)
+      const widget = node.addWidget('button', captureLabel, null, () => { void captureAndPreview(node) }, { serialize: false })
+      widget.serialize = false
+    }
+    if (node.comfyClass === saveNodeKind) {
+      const originalOnExecuted = node.onExecuted
+      node.onExecuted = function (message) {
+        if (typeof originalOnExecuted === 'function') originalOnExecuted.call(this, message)
+        node.__photoshopBridgeJobId = message?.ps_bridge_job_id ?? message?.job_id ?? null
+      }
+      const widget = node.addWidget('button', importLabel, null, () => { void importToPhotoshop(node) }, { serialize: false })
+      widget.serialize = false
+    }
   }
 })
