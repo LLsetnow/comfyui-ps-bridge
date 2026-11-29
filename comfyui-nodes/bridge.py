@@ -607,10 +607,20 @@ class Bridge:
         raise BridgeError("The Photoshop capture expired. Capture the active layer again and requeue this workflow.")
 
     def stage(self, prompt_id, run_id, capture, node_id, result):
-        rect = _rect(result["rect"])
-        if rect not in (capture["layer_rect"], capture["selection_rect"]):
-            raise BridgeError("The Photoshop result does not match a captured frame.")
-        width, height = rect["right"] - rect["left"], rect["bottom"] - rect["top"]
+        centered = capture is None
+        if centered:
+            if result.get("placement") != "center" or result.get("rect") is not None:
+                raise BridgeError("A centered Photoshop result cannot include a frame rectangle.")
+            width = _integer(result.get("width"), "result width")
+            height = _integer(result.get("height"), "result height")
+            if width * height > MAX_PIXELS:
+                raise BridgeError(f"Photoshop results must contain 1 to {MAX_PIXELS:,} pixels.")
+            rect = None
+        else:
+            rect = _rect(result.get("rect"))
+            if rect not in (capture["layer_rect"], capture["selection_rect"]):
+                raise BridgeError("The Photoshop result does not match a captured frame.")
+            width, height = rect["right"] - rect["left"], rect["bottom"] - rect["top"]
         channels = result.get("channels", 4)
         rgba, mask = result["rgba"], result["mask"]
         if (
@@ -622,16 +632,25 @@ class Bridge:
         ):
             raise BridgeError("The Photoshop result pixels do not match the captured frame.")
         now = time.monotonic()
-        metadata = {
-            **{key: capture[key] for key in ("session_id", "document_id", "document_width", "document_height")},
-            "id": str(uuid4()),
-            "left": rect["left"], "top": rect["top"], "width": width, "height": height,
-            "channels": channels,
-            "layer_name": _string(result["layer_name"], "result layer name"),
-        }
+        metadata = {"id": str(uuid4()), "width": width, "height": height, "channels": channels,
+                    "layer_name": _string(result["layer_name"], "result layer name")}
+        if centered:
+            metadata.update({"placement": "center", "document_id": None,
+                             "document_width": None, "document_height": None,
+                             "left": 0, "top": 0})
+        else:
+            metadata.update({
+                **{key: capture[key] for key in ("session_id", "document_id", "document_width", "document_height")},
+                "placement": "frame", "left": rect["left"], "top": rect["top"],
+            })
         job = Delivery(metadata, rgba, mask, now + CAPTURE_TTL, channels=channels)
         with self.lock:
             self.prune(now)
+            if centered:
+                session_id = max(self.panel_heartbeats, key=self.panel_heartbeats.get, default=None)
+                if session_id is None:
+                    raise BridgeError("请先在 Photoshop 打开并连接桥接面板，再运行 Save Image。")
+                metadata["session_id"] = session_id
             run = self.staged.get(run_id)
             if run is not None and (run.prompt_id != prompt_id or node_id in run.deliveries):
                 raise BridgeError("A Photoshop save node must produce a single result per run.")
@@ -778,7 +797,8 @@ def stage_result(run_id, capture_id, node_id, result):
     context = get_executing_context()
     if context is None or not run_id:
         raise BridgeError("The Photoshop result has no active ComfyUI workflow.")
-    _STATE.stage(context.prompt_id, run_id, get_capture(capture_id), node_id, result)
+    capture = get_capture(capture_id) if capture_id is not None else None
+    _STATE.stage(context.prompt_id, run_id, capture, node_id, result)
 
 
 async def _read_body(request, max_bytes):
