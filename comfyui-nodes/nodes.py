@@ -307,7 +307,7 @@ class PSBridgeSaveImage:
             "mask": mask_data,
         })
         preview = publish_preview(lambda: result_preview(size, pixels, mask_data, channels=channels))
-        return {"ui": {"images": [preview], "ps_bridge_job_id": job_id}}
+        return {"ui": {"images": [preview], "ps_bridge_job_id": [job_id]}}
 
 
 NODE_CLASS_MAPPINGS = {

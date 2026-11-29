@@ -140,7 +140,8 @@ app.registerExtension({
       const originalOnExecuted = node.onExecuted
       node.onExecuted = function (message) {
         if (typeof originalOnExecuted === 'function') originalOnExecuted.call(this, message)
-        node.__photoshopBridgeJobId = message?.ps_bridge_job_id ?? message?.job_id ?? null
+        const outputId = message?.ps_bridge_job_id ?? message?.job_id
+        node.__photoshopBridgeJobId = Array.isArray(outputId) ? outputId[0] ?? null : outputId ?? null
       }
       const widget = node.addWidget('button', importLabel, null, () => { void importToPhotoshop(node) }, { serialize: false })
       widget.serialize = false
