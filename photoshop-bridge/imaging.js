@@ -385,9 +385,18 @@ async function writeResult(doc, layer, job, pixels, mask) {
 
 async function importPhotoshop(job, rgba, mask) {
   return core.executeAsModal(async ({ hostControl }) => {
-    const doc = assertTargetDocument(job);
-    const previousDoc = app.activeDocument;
+    const centered = job.placement === "center";
+    const doc = centered
+      ? (app.documents.length ? app.activeDocument : null)
+      : assertTargetDocument(job);
+    if (!doc) throw new Error("请先在 Photoshop 打开目标文档");
+    const previousDoc = app.documents.length ? app.activeDocument : null;
     const previousLayers = Array.from(doc.activeLayers);
+    const target = centered ? {
+      ...job,
+      left: Math.floor((pixelValue(doc.width) - job.width) / 2),
+      top: Math.floor((pixelValue(doc.height) - job.height) / 2)
+    } : job;
     const history = await hostControl.suspendHistory({
       documentID: doc.id, name: "ComfyUI · 回贴带蒙版图层"
     });
@@ -397,7 +406,7 @@ async function importPhotoshop(job, rgba, mask) {
       const top = doc.layers[0];
       const layer = await doc.createLayer({ name: job.layer_name || "ComfyUI" });
       if (top && top.id !== layer.id) await layer.move(top, constants.ElementPlacement.PLACEBEFORE);
-      await writeResult(doc, layer, job, rgba, mask);
+      await writeResult(doc, layer, target, rgba, mask);
       const id = String(layer.id);
       committed = true;
       return id;
@@ -411,7 +420,7 @@ async function importPhotoshop(job, rgba, mask) {
         await hostControl.resumeHistory(history, committed);
       } finally {
         try {
-          if (previousDoc.id !== doc.id) app.activeDocument = previousDoc;
+          if (previousDoc && String(previousDoc.id) !== String(doc.id)) app.activeDocument = previousDoc;
         } catch (_) {}
       }
     }

@@ -248,6 +248,13 @@ function schedulePoll(delay = 1600) {
 
 function validateJob(job) {
   if (job.session_id !== sessionId) throw new Error("回贴任务属于另一个 Photoshop 会话");
+  if (job.placement === "center") {
+    if (!Number.isSafeInteger(job.width) || !Number.isSafeInteger(job.height) ||
+        job.width < 1 || job.height < 1 || job.width * job.height > MAX_PIXELS) {
+      throw new Error("居中导入任务的图像尺寸无效");
+    }
+    return;
+  }
   if (typeof job.document_id !== "string" || !job.document_id ||
       !Number.isSafeInteger(job.left) || !Number.isSafeInteger(job.top) ||
       !Number.isSafeInteger(job.width) || !Number.isSafeInteger(job.height) ||

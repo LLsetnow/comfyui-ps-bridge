@@ -8,6 +8,8 @@ const nodeKinds = {
   PSBridgeLoadMask: 'mask'
 }
 const captureLabel = '捕获并预览'
+const pasteLabel = '粘贴剪贴板'
+const loadImageNodeKind = 'PSBridgeLoadImage'
 let captureInFlight = null
 
 async function bridgeRequest(path, options) {
@@ -100,6 +102,46 @@ async function captureAndPreview(node) {
   }
 }
 
+async function pasteClipboardImage(node) {
+  const toast = app.extensionManager.toast
+  try {
+    if (!navigator.clipboard?.read) throw new Error('当前浏览器不支持读取剪贴板图片。')
+    const items = await navigator.clipboard.read()
+    let blob = null
+    for (const item of items) {
+      const imageType = item.types.find(type => type.startsWith('image/'))
+      if (imageType) {
+        blob = await item.getType(imageType)
+        break
+      }
+    }
+    if (!blob) throw new Error('剪贴板中没有图片。')
+    const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
+    const extension = extensions[blob.type] || 'png'
+    const filename = `ps-bridge-clipboard-${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`
+    const form = new FormData()
+    form.append('image', new File([blob], filename, { type: blob.type || 'image/png' }))
+    form.append('type', 'input')
+    form.append('subfolder', '')
+    form.append('overwrite', 'true')
+    const response = await api.fetchApi('/upload/image', { method: 'POST', body: form })
+    const uploaded = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(uploaded.error || `图片上传失败（HTTP ${response.status}）`)
+    const imageName = String(uploaded.name || filename)
+    const imageWidget = node.widgets?.find(widget => widget.name === 'image')
+    const sourceWidget = node.widgets?.find(widget => widget.name === 'source')
+    if (!imageWidget) throw new Error('找不到图片选择控件，请重新载入工作流。')
+    const values = imageWidget.options?.values
+    if (Array.isArray(values) && !values.includes(imageName)) values.push(imageName)
+    imageWidget.value = imageName
+    if (sourceWidget) sourceWidget.value = '上传图片'
+    node.setDirtyCanvas(true, true)
+    toast.success('剪贴板图片已载入', { description: '运行工作流后会把结果居中导入 Photoshop。' })
+  } catch (error) {
+    toast.error('无法粘贴图片', { description: error.message })
+  }
+}
+
 app.registerExtension({
   name: 'PhotoshopBridge.CapturePreview',
   setup() {
@@ -111,5 +153,9 @@ app.registerExtension({
     showSourcePreviewSize(node)
     const widget = node.addWidget('button', captureLabel, null, () => { void captureAndPreview(node) }, { serialize: false })
     widget.serialize = false
+    if (node.comfyClass === loadImageNodeKind) {
+      const pasteWidget = node.addWidget('button', pasteLabel, null, () => { void pasteClipboardImage(node) }, { serialize: false })
+      pasteWidget.serialize = false
+    }
   }
 })

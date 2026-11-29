@@ -3,13 +3,15 @@
 import base64
 import binascii
 import io
+import os
 from dataclasses import dataclass
 
 import numpy as np
 import torch
-from PIL import Image
+import folder_paths
+from PIL import Image, ImageOps
 
-from .bridge import get_capture, get_prompt_binding, stage_result
+from .bridge import MAX_PIXELS, get_capture, get_prompt_binding, stage_result
 from .previews import publish_preview, result_preview
 
 
@@ -188,15 +190,24 @@ class PSBridgeLayerName:
 
 class PSBridgeLoadImage:
     CATEGORY = CATEGORY
-    DESCRIPTION = "Load pixels within the captured selection, or the whole active layer when there is no selection. Also output a full-white mask with the same dimensions as the image."
+    DESCRIPTION = "Load a Photoshop capture or an uploaded/clipboard image. The frame output is empty for uploaded images."
     FUNCTION = "load_image"
     RETURN_TYPES = ("IMAGE", FRAME_TYPE, "MASK")
     RETURN_NAMES = ("image", "frame", "mask")
 
     @classmethod
     def INPUT_TYPES(cls):
+        input_dir = folder_paths.get_input_directory()
+        images = [
+            name for name in os.listdir(input_dir)
+            if os.path.isfile(os.path.join(input_dir, name))
+        ]
+        images = folder_paths.filter_files_content_types(images, ["image"])
         return {
-            "required": {},
+            "required": {
+                "source": (["Photoshop", "上传图片"], {"default": "Photoshop"}),
+                "image": (sorted(images) or [""], {"image_upload": True}),
+            },
             "optional": {"capture_id": ("STRING", {"default": ""})},
             "hidden": {"prompt": "PROMPT", "node_id": "UNIQUE_ID"},
         }
@@ -205,8 +216,35 @@ class PSBridgeLoadImage:
     def IS_CHANGED(cls, **_):
         return float("nan")
 
-    def load_image(self, capture_id="", prompt=None, node_id=None):
+    def load_image(self, source="Photoshop", image="", capture_id="", prompt=None, node_id=None):
         run_id, bound_capture_id = get_prompt_binding(prompt, node_id)
+        if source == "上传图片":
+            if not image:
+                raise ValueError("请先上传图片，或点击「粘贴剪贴板」。")
+            path = folder_paths.get_annotated_filepath(image)
+            try:
+                modified_ns = os.stat(path).st_mtime_ns
+                with Image.open(path) as opened:
+                    oriented = ImageOps.exif_transpose(opened)
+                    width, height = oriented.size
+                    if width < 1 or height < 1 or width * height > MAX_PIXELS:
+                        raise ValueError(f"图片尺寸必须在 1 到 {MAX_PIXELS:,} 像素范围内。")
+                    rgba = oriented.convert("RGBA")
+                    rgba.load()
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise ValueError("无法读取这张图片，请重新上传。") from exc
+            rgb = np.asarray(rgba.convert("RGB"), dtype=np.uint8).copy()
+            image_tensor = torch.from_numpy(rgb.astype(np.float32) / 255.0).unsqueeze(0)
+            alpha = np.asarray(rgba.getchannel("A"), dtype=np.uint8).copy()
+            mask_tensor = torch.from_numpy(alpha.astype(np.float32) / 255.0).unsqueeze(0)
+            preview = publish_preview(
+                lambda: rgba,
+                key=("uploaded-image", image, modified_ns),
+                source_size=(width, height),
+            )
+            return {"ui": {"images": [preview]}, "result": (image_tensor, None, mask_tensor)}
+        if source != "Photoshop":
+            raise ValueError("未知图片来源，请选择 Photoshop 或上传图片。")
         capture = get_capture(bound_capture_id)
         asset = _image_asset(capture)
         rect = Rect.from_asset(asset)
@@ -260,7 +298,7 @@ class PSBridgeLoadMask:
 
 class PSBridgeSaveImage:
     CATEGORY = CATEGORY
-    DESCRIPTION = "Return one processed image as a masked layer in its original Photoshop position after the workflow succeeds."
+    DESCRIPTION = "Return one processed image as a Photoshop layer at its frame position, or centered on the active document when frame is not connected."
     FUNCTION = "save_image"
     RETURN_TYPES = ()
     OUTPUT_NODE = True
@@ -270,10 +308,9 @@ class PSBridgeSaveImage:
         return {
             "required": {
                 "image": ("IMAGE",),
-                "frame": (FRAME_TYPE,),
                 "layer_name": ("STRING", {"default": "ComfyUI Result"}),
             },
-            "optional": {"mask": ("MASK",)},
+            "optional": {"frame": (FRAME_TYPE,), "mask": ("MASK",)},
             "hidden": {"prompt": "PROMPT", "node_id": "UNIQUE_ID"},
         }
 
@@ -281,26 +318,38 @@ class PSBridgeSaveImage:
     def IS_CHANGED(cls, **_):
         return float("nan")
 
-    def save_image(self, image, frame, layer_name, mask=None, prompt=None, node_id=None):
+    def save_image(self, image, layer_name, frame=None, mask=None, prompt=None, node_id=None):
         run_id, _ = get_prompt_binding(prompt, node_id)
-        _require_frame(frame, run_id)
-        capture = get_capture(frame.capture_id)
-        size = frame.rect.size
+        if frame is not None:
+            _require_frame(frame, run_id)
+            capture = get_capture(frame.capture_id)
+            size = frame.rect.size
+        else:
+            capture = None
+            size = (int(image.shape[2]), int(image.shape[1])) if image.ndim == 4 else None
+            if size is None:
+                raise ValueError("Photoshop Bridge Save Image requires one non-empty image.")
         if mask is None:
-            source = MASK_FOR_IMAGE_SOURCE[frame.source]
-            asset = capture["assets"][MASK_ASSET[source]]
-            if asset is None:
+            if frame is None:
                 mask_data = b"\xff" * (size[0] * size[1])
-            elif Rect.from_asset(asset) == frame.rect and "raw" in asset and asset.get("mode") == "L":
-                mask_data = asset["raw"]
             else:
-                mask_data = _load_mask(asset, frame.rect).tobytes()
+                source = MASK_FOR_IMAGE_SOURCE[frame.source]
+                asset = capture["assets"][MASK_ASSET[source]]
+                if asset is None:
+                    mask_data = b"\xff" * (size[0] * size[1])
+                elif Rect.from_asset(asset) == frame.rect and "raw" in asset and asset.get("mode") == "L":
+                    mask_data = asset["raw"]
+                else:
+                    mask_data = _load_mask(asset, frame.rect).tobytes()
         else:
             mask_data = _mask_bytes(mask, size)
         layer_name = layer_name.replace("\0", " ").replace("\r", " ").replace("\n", " ").strip()[:160]
         pixels, channels = _image_bytes(image, size)
-        stage_result(run_id, frame.capture_id, node_id, {
-            "rect": frame.rect.as_dict(),
+        stage_result(run_id, frame.capture_id if frame is not None else None, node_id, {
+            "rect": frame.rect.as_dict() if frame is not None else None,
+            "width": size[0],
+            "height": size[1],
+            "placement": "frame" if frame is not None else "center",
             "layer_name": layer_name or "ComfyUI Result",
             "rgba": pixels,
             "channels": channels,
