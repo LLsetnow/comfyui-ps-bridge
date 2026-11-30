@@ -349,6 +349,7 @@ class Delivery:
     mask: bytes
     expires: float
     channels: int = 4
+    keep_for_manual_import: bool = True
     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _bundle_raw: bytes | None = field(default=None, init=False, repr=False)
     _bundle_gzip: bytes | None = field(default=None, init=False, repr=False)
@@ -639,9 +640,24 @@ class Bridge:
             run = self.staged.get(run_id)
             if run is not None and (run.prompt_id != prompt_id or node_id in run.deliveries):
                 raise BridgeError("A Photoshop save node must produce a single result per run.")
-            existing = self._retained_results()
+            def same_document(item):
+                return all(item.metadata[key] == metadata[key] for key in ("session_id", "document_id"))
+
+            # Replace only the replay cache. Pending deliveries still need their
+            # original pixels, and other Save Image outputs in this run stay valid.
+            replaced = {job_id for job_id, item in self.completed_outputs.items() if same_document(item)}
+            existing = self._retained_results(exclude_completed=replaced)
             if len(existing) >= 64 or sum(item.size for item in existing) + job.size > MAX_RESULT_BYTES:
                 raise BridgeError("Photoshop result storage is full. Open the Photoshop bridge panel to receive waiting results.")
+            for job_id in replaced:
+                del self.completed_outputs[job_id]
+            # A previous run may have finished before its history was reconciled.
+            # Let it deliver normally if successful, but do not restore its replay cache.
+            for older_id, older_run in self.staged.items():
+                if older_id != run_id:
+                    for item in older_run.deliveries.values():
+                        if same_document(item):
+                            item.keep_for_manual_import = False
             if run is None:
                 run = StagedRun(prompt_id)
                 self.staged[run_id] = run
@@ -649,9 +665,11 @@ class Bridge:
         self._notify_stage()
         return metadata["id"]
 
-    def _retained_results(self):
+    def _retained_results(self, exclude_completed=()):
         retained = {job.metadata["id"]: job for job in self.pending.values()}
-        retained.update({job.metadata["id"]: job for job in self.completed_outputs.values()})
+        retained.update({
+            job_id: job for job_id, job in self.completed_outputs.items() if job_id not in exclude_completed
+        })
         retained.update({
             job.metadata["id"]: job
             for run in self.staged.values()
@@ -663,14 +681,7 @@ class Bridge:
         now = time.monotonic()
         with self.lock:
             self.prune(now)
-            source = self.completed_outputs.get(job_id) or self.pending.get(job_id)
-            if source is None:
-                source = next((
-                    job
-                    for run in self.staged.values()
-                    for job in run.deliveries.values()
-                    if job.metadata["id"] == job_id
-                ), None)
+            source = self.completed_outputs.get(job_id)
             if source is None:
                 return None
             existing = self._retained_results()
@@ -702,7 +713,8 @@ class Bridge:
                 for job in run.deliveries.values():
                     job.expires = now + RESULT_TTL
                     self.pending[job.metadata["id"]] = job
-                    self.completed_outputs[job.metadata["id"]] = job
+                    if job.keep_for_manual_import:
+                        self.completed_outputs[job.metadata["id"]] = job
                     notify_sessions.add(job.metadata["session_id"])
         for session_id in notify_sessions:
             self._notify_session(session_id)
