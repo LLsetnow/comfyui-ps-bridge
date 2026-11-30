@@ -299,7 +299,7 @@ class PSBridgeSaveImage:
             mask_data = _mask_bytes(mask, size)
         layer_name = layer_name.replace("\0", " ").replace("\r", " ").replace("\n", " ").strip()[:160]
         pixels, channels = _image_bytes(image, size)
-        stage_result(run_id, frame.capture_id, node_id, {
+        job_id = stage_result(run_id, frame.capture_id, node_id, {
             "rect": frame.rect.as_dict(),
             "layer_name": layer_name or "ComfyUI Result",
             "rgba": pixels,
@@ -307,7 +307,7 @@ class PSBridgeSaveImage:
             "mask": mask_data,
         })
         preview = publish_preview(lambda: result_preview(size, pixels, mask_data, channels=channels))
-        return {"ui": {"images": [preview]}}
+        return {"ui": {"images": [preview], "ps_bridge_job_id": [job_id]}}
 
 
 NODE_CLASS_MAPPINGS = {

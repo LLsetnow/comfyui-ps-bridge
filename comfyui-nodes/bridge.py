@@ -349,6 +349,7 @@ class Delivery:
     mask: bytes
     expires: float
     channels: int = 4
+    keep_for_manual_import: bool = True
     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _bundle_raw: bytes | None = field(default=None, init=False, repr=False)
     _bundle_gzip: bytes | None = field(default=None, init=False, repr=False)
@@ -400,6 +401,7 @@ class Bridge:
         self.latest = None
         self.staged: dict[str, StagedRun] = {}
         self.pending: dict[str, Delivery] = {}
+        self.completed_outputs: dict[str, Delivery] = {}
         self._session_waiters: dict[str, list[asyncio.Event]] = {}
         self._capture_waiters: dict[str, list[asyncio.Event]] = {}
         self._stage_waiter: asyncio.Event | None = None
@@ -454,6 +456,9 @@ class Bridge:
             if job.expires <= now:
                 del self.pending[job_id]
                 LOGGER.warning("Photoshop delivery %s expired before acknowledgement", job_id)
+        for job_id, job in list(self.completed_outputs.items()):
+            if job.expires <= now:
+                del self.completed_outputs[job_id]
         for run_id, run in list(self.staged.items()):
             if all(job.expires <= now for job in run.deliveries.values()):
                 del self.staged[run_id]
@@ -635,15 +640,59 @@ class Bridge:
             run = self.staged.get(run_id)
             if run is not None and (run.prompt_id != prompt_id or node_id in run.deliveries):
                 raise BridgeError("A Photoshop save node must produce a single result per run.")
-            existing = list(self.pending.values())
-            existing.extend(item for item_run in self.staged.values() for item in item_run.deliveries.values())
+            def same_document(item):
+                return all(item.metadata[key] == metadata[key] for key in ("session_id", "document_id"))
+
+            # Replace only the replay cache. Pending deliveries still need their
+            # original pixels, and other Save Image outputs in this run stay valid.
+            replaced = {job_id for job_id, item in self.completed_outputs.items() if same_document(item)}
+            existing = self._retained_results(exclude_completed=replaced)
             if len(existing) >= 64 or sum(item.size for item in existing) + job.size > MAX_RESULT_BYTES:
                 raise BridgeError("Photoshop result storage is full. Open the Photoshop bridge panel to receive waiting results.")
+            for job_id in replaced:
+                del self.completed_outputs[job_id]
+            # A previous run may have finished before its history was reconciled.
+            # Let it deliver normally if successful, but do not restore its replay cache.
+            for older_id, older_run in self.staged.items():
+                if older_id != run_id:
+                    for item in older_run.deliveries.values():
+                        if same_document(item):
+                            item.keep_for_manual_import = False
             if run is None:
                 run = StagedRun(prompt_id)
                 self.staged[run_id] = run
             run.deliveries[node_id] = job
         self._notify_stage()
+        return metadata["id"]
+
+    def _retained_results(self, exclude_completed=()):
+        retained = {job.metadata["id"]: job for job in self.pending.values()}
+        retained.update({
+            job_id: job for job_id, job in self.completed_outputs.items() if job_id not in exclude_completed
+        })
+        retained.update({
+            job.metadata["id"]: job
+            for run in self.staged.values()
+            for job in run.deliveries.values()
+        })
+        return list(retained.values())
+
+    def manual_import(self, job_id):
+        now = time.monotonic()
+        with self.lock:
+            self.prune(now)
+            source = self.completed_outputs.get(job_id)
+            if source is None:
+                return None
+            existing = self._retained_results()
+            if len(existing) >= 64 or sum(item.size for item in existing) + source.size > MAX_RESULT_BYTES:
+                raise BridgeError("Photoshop result storage is full. Wait for waiting imports to finish and try again.")
+            metadata = {**source.metadata, "id": str(uuid4())}
+            copy = Delivery(metadata, source.rgba, source.mask, now + RESULT_TTL, channels=source.channels)
+            self.pending[metadata["id"]] = copy
+            session_id = copy.metadata["session_id"]
+        self._notify_session(session_id)
+        return metadata["id"]
 
     def reconcile(self, queue):
         now = time.monotonic()
@@ -657,11 +706,16 @@ class Bridge:
                 continue
             with self.lock:
                 run = self.staged.pop(run_id, None)
-                if run is not None and history[1]:
-                    for job in run.deliveries.values():
-                        job.expires = now + RESULT_TTL
-                        self.pending[job.metadata["id"]] = job
-                        notify_sessions.add(job.metadata["session_id"])
+                if run is None:
+                    continue
+                if not history[1]:
+                    continue
+                for job in run.deliveries.values():
+                    job.expires = now + RESULT_TTL
+                    self.pending[job.metadata["id"]] = job
+                    if job.keep_for_manual_import:
+                        self.completed_outputs[job.metadata["id"]] = job
+                    notify_sessions.add(job.metadata["session_id"])
         for session_id in notify_sessions:
             self._notify_session(session_id)
         with self.lock:
@@ -778,7 +832,7 @@ def stage_result(run_id, capture_id, node_id, result):
     context = get_executing_context()
     if context is None or not run_id:
         raise BridgeError("The Photoshop result has no active ComfyUI workflow.")
-    _STATE.stage(context.prompt_id, run_id, get_capture(capture_id), node_id, result)
+    return _STATE.stage(context.prompt_id, run_id, get_capture(capture_id), node_id, result)
 
 
 async def _read_body(request, max_bytes):
@@ -1011,6 +1065,16 @@ def register(server, node_types, capture_preview):
         if wait > 0:
             return web.json_response(await _STATE.wait_panel(session_id, supports_capture, wait))
         return web.json_response(_STATE.poll_panel(session_id, supports_capture))
+
+    @routes.post(f"{API}/jobs/{{job_id}}/import")
+    @browser_only
+    async def import_job(request):
+        if request.content_type != "application/json":
+            raise BridgeError("Expected application/json.")
+        copy_id = _STATE.manual_import(request.match_info["job_id"])
+        if copy_id is None:
+            return web.json_response({"error": "该结果已过期或 ComfyUI 重启后不可用，请重新运行 Save Image。"}, status=404)
+        return web.json_response({"ok": True, "job_id": copy_id}, status=202)
 
     @routes.post(f"{API}/sessions/bye")
     @authorized
